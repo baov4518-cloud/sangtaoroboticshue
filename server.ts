@@ -2,7 +2,6 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
 import express, { type NextFunction, type Request, type Response } from 'express';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -12,88 +11,73 @@ const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR?.trim() || 'data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const DB_PATH = path.join(DATA_DIR, 'r2_lab.db');
+const DB_PATH = path.join(DATA_DIR, 'r2_lab.json');
 
-const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    username TEXT NOT NULL UNIQUE,
-    team_name TEXT NOT NULL,
-    organization TEXT NOT NULL DEFAULT '',
-    role TEXT NOT NULL CHECK(role IN ('team', 'admin')),
-    password_hash TEXT NOT NULL,
-    current_case INTEGER NOT NULL DEFAULT 1,
-    drawn_cases TEXT NOT NULL DEFAULT '[]',
-    created_at TEXT NOT NULL,
-    last_active_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS app_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS test_runs (
-    id TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL,
-    team_label TEXT NOT NULL,
-    case_id INTEGER NOT NULL CHECK(case_id >= 1 AND case_id <= 36),
-    correct INTEGER NOT NULL CHECK(correct >= 0 AND correct <= 8),
-    wrong INTEGER NOT NULL CHECK(wrong >= 0 AND wrong <= 8),
-    resets INTEGER NOT NULL CHECK(resets >= 0 AND resets <= 5),
-    elapsed REAL NOT NULL CHECK(elapsed >= 0 AND elapsed <= 150),
-    depart INTEGER NOT NULL CHECK(depart IN (0, 1)),
-    metro_ok INTEGER NOT NULL CHECK(metro_ok IN (0, 1)),
-    home INTEGER NOT NULL CHECK(home IN (0, 1)),
-    score INTEGER NOT NULL,
-    pass INTEGER NOT NULL CHECK(pass IN (0, 1)),
-    notes TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_test_runs_user_created ON test_runs(user_id, created_at DESC);
-  CREATE INDEX IF NOT EXISTS idx_test_runs_case ON test_runs(case_id);
-  CREATE INDEX IF NOT EXISTS idx_test_runs_created ON test_runs(created_at DESC);
-`);
-
-interface UserRow {
+interface UserRecord {
   id: string;
   username: string;
-  team_name: string;
+  teamName: string;
   organization: string;
   role: 'team' | 'admin';
-  password_hash: string;
-  current_case: number;
-  drawn_cases: string;
-  created_at: string;
-  last_active_at: string;
+  passwordHash: string;
+  currentCase: number;
+  drawnCases: number[];
+  createdAt: string;
+  lastActiveAt: string;
 }
 
-interface RunRow {
+interface RunRecord {
   id: string;
-  user_id: string;
-  team_label: string;
-  case_id: number;
+  userId: string;
+  teamLabel: string;
+  caseId: number;
   correct: number;
   wrong: number;
   resets: number;
   elapsed: number;
-  depart: number;
-  metro_ok: number;
-  home: number;
+  depart: boolean;
+  metroOK: boolean;
+  home: boolean;
   score: number;
-  pass: number;
+  pass: boolean;
   notes: string;
-  created_at: string;
+  createdAt: string;
+}
+
+interface StoreData {
+  users: UserRecord[];
+  runs: RunRecord[];
+  adminPasswordHash: string | null;
+}
+
+function loadStore(): StoreData {
+  try {
+    if (!fs.existsSync(DB_PATH)) {
+      return { users: [], runs: [], adminPasswordHash: null };
+    }
+    const raw = fs.readFileSync(DB_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return {
+      users: Array.isArray(parsed?.users) ? parsed.users : [],
+      runs: Array.isArray(parsed?.runs) ? parsed.runs : [],
+      adminPasswordHash: typeof parsed?.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
+    };
+  } catch (err) {
+    console.error('Failed to load data store, initializing empty store:', err);
+    return { users: [], runs: [], adminPasswordHash: null };
+  }
+}
+
+const store: StoreData = loadStore();
+
+function saveStore() {
+  const tmpPath = `${DB_PATH}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmpPath, DB_PATH);
 }
 
 interface AuthedRequest extends Request {
-  authUser?: UserRow;
+  authUser?: UserRecord;
 }
 
 function hashPassword(password: string): Promise<string> {
@@ -135,7 +119,7 @@ function constantTimeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-function signToken(user: UserRow): string {
+function signToken(user: UserRecord): string {
   const payload = {
     sub: user.id,
     role: user.role,
@@ -169,53 +153,48 @@ function verifyToken(token: string): { sub: string; role: 'team' | 'admin'; exp:
   }
 }
 
-function parseDrawnCases(raw: string): number[] {
-  try {
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    const unique = new Set<number>();
-    for (const item of arr) {
-      if (Number.isInteger(item) && item >= 1 && item <= 36) {
-        unique.add(item);
-      }
+function sanitizeDrawnCases(input: unknown): number[] {
+  if (!Array.isArray(input)) return [];
+  const unique = new Set<number>();
+  for (const item of input) {
+    if (Number.isInteger(item) && item >= 1 && item <= 36) {
+      unique.add(item);
     }
-    return Array.from(unique).slice(0, 36);
-  } catch {
-    return [];
   }
+  return Array.from(unique).slice(0, 36);
 }
 
-function serializeUser(row: UserRow) {
+function serializeUser(user: UserRecord) {
   return {
-    id: row.id,
-    username: row.username,
-    teamName: row.team_name,
-    organization: row.organization,
-    role: row.role,
-    currentCase: row.current_case,
-    drawnCases: parseDrawnCases(row.drawn_cases),
-    createdAt: row.created_at,
-    lastActiveAt: row.last_active_at,
+    id: user.id,
+    username: user.username,
+    teamName: user.teamName,
+    organization: user.organization,
+    role: user.role,
+    currentCase: user.currentCase,
+    drawnCases: sanitizeDrawnCases(user.drawnCases),
+    createdAt: user.createdAt,
+    lastActiveAt: user.lastActiveAt,
   };
 }
 
-function serializeRun(row: RunRow) {
+function serializeRun(run: RunRecord) {
   return {
-    id: row.id,
-    userId: row.user_id,
-    team: row.team_label,
-    caseId: row.case_id,
-    correct: row.correct,
-    wrong: row.wrong,
-    resets: row.resets,
-    elapsed: row.elapsed,
-    depart: row.depart === 1,
-    metroOK: row.metro_ok === 1,
-    home: row.home === 1,
-    score: row.score,
-    pass: row.pass === 1,
-    notes: row.notes,
-    at: row.created_at,
+    id: run.id,
+    userId: run.userId,
+    team: run.teamLabel,
+    caseId: run.caseId,
+    correct: run.correct,
+    wrong: run.wrong,
+    resets: run.resets,
+    elapsed: run.elapsed,
+    depart: run.depart,
+    metroOK: run.metroOK,
+    home: run.home,
+    score: run.score,
+    pass: run.pass,
+    notes: run.notes,
+    at: run.createdAt,
   };
 }
 
@@ -224,27 +203,29 @@ function getEnvAdminPasscode(): string {
 }
 
 function isAdminConfigured(): boolean {
-  if (getEnvAdminPasscode().length > 0) return true;
-  const row = db
-    .prepare("SELECT value FROM app_settings WHERE key = 'admin_password_hash'")
-    .get() as { value: string } | undefined;
-  return Boolean(row?.value);
+  return getEnvAdminPasscode().length > 0 || Boolean(store.adminPasswordHash);
 }
 
-function ensureAdminUserRecord(): UserRow {
-  const existing = db
-    .prepare("SELECT * FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1")
-    .get() as UserRow | undefined;
+function ensureAdminUserRecord(): UserRecord {
+  const existing = store.users.find((u) => u.role === 'admin');
   if (existing) return existing;
 
   const now = new Date().toISOString();
-  const id = crypto.randomUUID();
-  db.prepare(
-    `INSERT INTO users (id, username, team_name, organization, role, password_hash, current_case, drawn_cases, created_at, last_active_at)
-     VALUES (?, 'admin', 'Ban Tổ Chức · Robotics Huế 2026', 'BTC R2 Huế 2026', 'admin', 'env-or-settings-managed', 1, '[]', ?, ?)`,
-  ).run(id, now, now);
-
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow;
+  const adminUser: UserRecord = {
+    id: crypto.randomUUID(),
+    username: 'admin',
+    teamName: 'Ban Tổ Chức · Robotics Huế 2026',
+    organization: 'BTC R2 Huế 2026',
+    role: 'admin',
+    passwordHash: 'env-or-settings-managed',
+    currentCase: 1,
+    drawnCases: [],
+    createdAt: now,
+    lastActiveAt: now,
+  };
+  store.users.push(adminUser);
+  saveStore();
+  return adminUser;
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -259,7 +240,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
     res.status(401).json({ error: 'Phiên đăng nhập không hợp lệ hoặc đã hết hạn.' });
     return;
   }
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(claims.sub) as UserRow | undefined;
+  const user = store.users.find((u) => u.id === claims.sub);
   if (!user || user.role !== claims.role) {
     res.status(401).json({ error: 'Tài khoản không tồn tại hoặc đã bị thu hồi.' });
     return;
@@ -321,22 +302,29 @@ app.post('/api/auth/register', async (req, res) => {
       return;
     }
 
-    const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(rawUsername);
-    if (existing) {
+    if (store.users.some((u) => u.username === rawUsername)) {
       res.status(409).json({ error: 'Tên đăng nhập này đã được sử dụng.' });
       return;
     }
 
     const passwordHash = await hashPassword(password);
-    const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const created: UserRecord = {
+      id: crypto.randomUUID(),
+      username: rawUsername,
+      teamName,
+      organization,
+      role: 'team',
+      passwordHash,
+      currentCase: 1,
+      drawnCases: [],
+      createdAt: now,
+      lastActiveAt: now,
+    };
 
-    db.prepare(
-      `INSERT INTO users (id, username, team_name, organization, role, password_hash, current_case, drawn_cases, created_at, last_active_at)
-       VALUES (?, ?, ?, ?, 'team', ?, 1, '[]', ?, ?)`,
-    ).run(id, rawUsername, teamName, organization, passwordHash, now, now);
+    store.users.push(created);
+    saveStore();
 
-    const created = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as UserRow;
     const token = signToken(created);
     res.status(201).json({ token, user: serializeUser(created) });
   } catch (err) {
@@ -355,23 +343,20 @@ app.post('/api/auth/login', async (req, res) => {
       return;
     }
 
-    const user = db.prepare("SELECT * FROM users WHERE username = ? AND role = 'team'").get(rawUsername) as
-      | UserRow
-      | undefined;
+    const user = store.users.find((u) => u.username === rawUsername && u.role === 'team');
     if (!user) {
       res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu.' });
       return;
     }
 
-    const valid = await verifyPassword(password, user.password_hash);
+    const valid = await verifyPassword(password, user.passwordHash);
     if (!valid) {
       res.status(401).json({ error: 'Sai tên đăng nhập hoặc mật khẩu.' });
       return;
     }
 
-    const now = new Date().toISOString();
-    db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(now, user.id);
-    user.last_active_at = now;
+    user.lastActiveAt = new Date().toISOString();
+    saveStore();
 
     const token = signToken(user);
     res.json({ token, user: serializeUser(user) });
@@ -383,8 +368,8 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.post('/api/auth/admin/setup', async (req, res) => {
   try {
-    if (getEnvAdminPasscode().length > 0) {
-      res.status(409).json({ error: 'Mã quản trị đã được cấu hình trên máy chủ.' });
+    if (getEnvAdminPasscode().length > 0 || store.adminPasswordHash) {
+      res.status(409).json({ error: 'Mật khẩu quản trị đã được thiết lập trước đó.' });
       return;
     }
 
@@ -395,27 +380,15 @@ app.post('/api/auth/admin/setup', async (req, res) => {
     }
 
     const passwordHash = await hashPassword(password);
-    const claimTx = db.transaction(() => {
-      const existing = db
-        .prepare("SELECT value FROM app_settings WHERE key = 'admin_password_hash'")
-        .get() as { value: string } | undefined;
-      if (existing) {
-        return false;
-      }
-      db.prepare("INSERT INTO app_settings (key, value) VALUES ('admin_password_hash', ?)").run(passwordHash);
-      return true;
-    });
-
-    const claimed = claimTx();
-    if (!claimed) {
+    if (getEnvAdminPasscode().length > 0 || store.adminPasswordHash) {
       res.status(409).json({ error: 'Mật khẩu quản trị đã được thiết lập trước đó.' });
       return;
     }
 
+    store.adminPasswordHash = passwordHash;
     const adminUser = ensureAdminUserRecord();
-    const now = new Date().toISOString();
-    db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(now, adminUser.id);
-    adminUser.last_active_at = now;
+    adminUser.lastActiveAt = new Date().toISOString();
+    saveStore();
 
     const token = signToken(adminUser);
     res.status(201).json({ token, user: serializeUser(adminUser) });
@@ -438,15 +411,11 @@ app.post('/api/auth/admin/login', async (req, res) => {
 
     if (envPasscode.length > 0) {
       valid = constantTimeStringEqual(password, envPasscode);
+    } else if (store.adminPasswordHash) {
+      valid = await verifyPassword(password, store.adminPasswordHash);
     } else {
-      const row = db
-        .prepare("SELECT value FROM app_settings WHERE key = 'admin_password_hash'")
-        .get() as { value: string } | undefined;
-      if (!row?.value) {
-        res.status(400).json({ error: 'Chưa thiết lập mật khẩu quản trị. Hãy thiết lập lần đầu.' });
-        return;
-      }
-      valid = await verifyPassword(password, row.value);
+      res.status(400).json({ error: 'Chưa thiết lập mật khẩu quản trị. Hãy thiết lập lần đầu.' });
+      return;
     }
 
     if (!valid) {
@@ -455,9 +424,8 @@ app.post('/api/auth/admin/login', async (req, res) => {
     }
 
     const adminUser = ensureAdminUserRecord();
-    const now = new Date().toISOString();
-    db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(now, adminUser.id);
-    adminUser.last_active_at = now;
+    adminUser.lastActiveAt = new Date().toISOString();
+    saveStore();
 
     const token = signToken(adminUser);
     res.json({ token, user: serializeUser(adminUser) });
@@ -473,53 +441,36 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
 
 app.put('/api/team/state', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  const currentCase = Number.isInteger(req.body?.currentCase)
-    ? Math.min(36, Math.max(1, req.body.currentCase))
-    : user.current_case;
-
-  let drawnCases = parseDrawnCases(user.drawn_cases);
-  if (Array.isArray(req.body?.drawnCases)) {
-    const clean = new Set<number>();
-    for (const item of req.body.drawnCases) {
-      if (Number.isInteger(item) && item >= 1 && item <= 36) {
-        clean.add(item);
-      }
-    }
-    drawnCases = Array.from(clean).slice(0, 36);
+  if (Number.isInteger(req.body?.currentCase)) {
+    user.currentCase = Math.min(36, Math.max(1, req.body.currentCase));
   }
-
-  let teamName = user.team_name;
+  if (Array.isArray(req.body?.drawnCases)) {
+    user.drawnCases = sanitizeDrawnCases(req.body.drawnCases);
+  }
   if (typeof req.body?.teamName === 'string') {
     const trimmed = req.body.teamName.trim();
     if (trimmed.length >= 2 && trimmed.length <= 80) {
-      teamName = trimmed;
+      user.teamName = trimmed;
     }
   }
-
-  let organization = user.organization;
   if (typeof req.body?.organization === 'string') {
     const trimmed = req.body.organization.trim();
     if (trimmed.length <= 100) {
-      organization = trimmed;
+      user.organization = trimmed;
     }
   }
-
-  const now = new Date().toISOString();
-  db.prepare(
-    `UPDATE users
-     SET current_case = ?, drawn_cases = ?, team_name = ?, organization = ?, last_active_at = ?
-     WHERE id = ?`,
-  ).run(currentCase, JSON.stringify(drawnCases), teamName, organization, now, user.id);
-
-  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as UserRow;
-  res.json({ user: serializeUser(updated) });
+  user.lastActiveAt = new Date().toISOString();
+  saveStore();
+  res.json({ user: serializeUser(user) });
 });
 
 app.get('/api/runs', requireAuth, (req: AuthedRequest, res) => {
-  const rows = db
-    .prepare('SELECT * FROM test_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 500')
-    .all(req.authUser!.id) as RunRow[];
-  res.json({ runs: rows.map(serializeRun) });
+  const runs = store.runs
+    .filter((r) => r.userId === req.authUser!.id)
+    .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1))
+    .slice(0, 500)
+    .map(serializeRun);
+  res.json({ runs });
 });
 
 app.post('/api/runs', requireAuth, (req: AuthedRequest, res) => {
@@ -533,7 +484,7 @@ app.post('/api/runs', requireAuth, (req: AuthedRequest, res) => {
   const metroOK = Boolean(req.body?.metroOK);
   const home = Boolean(req.body?.home);
   const rawTeamLabel = typeof req.body?.team === 'string' ? req.body.team.trim() : '';
-  const teamLabel = (rawTeamLabel || user.team_name).slice(0, 80);
+  const teamLabel = (rawTeamLabel || user.teamName).slice(0, 80);
   const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 500) : '';
 
   if (
@@ -562,127 +513,110 @@ app.post('/api/runs', requireAuth, (req: AuthedRequest, res) => {
     30 * (Number(depart) + Number(metroOK) + Number(home)) +
     50 -
     10 * resets;
-  const pass = score === 380 && resets === 0 && elapsed <= 150 ? 1 : 0;
+  const pass = score === 380 && resets === 0 && elapsed <= 150;
 
-  const id = crypto.randomUUID();
   const now = new Date().toISOString();
-
-  db.prepare(
-    `INSERT INTO test_runs (id, user_id, team_label, case_id, correct, wrong, resets, elapsed, depart, metro_ok, home, score, pass, notes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    user.id,
+  const created: RunRecord = {
+    id: crypto.randomUUID(),
+    userId: user.id,
     teamLabel,
     caseId,
     correct,
     wrong,
     resets,
-    Number(elapsed.toFixed(1)),
-    depart ? 1 : 0,
-    metroOK ? 1 : 0,
-    home ? 1 : 0,
+    elapsed: Number(elapsed.toFixed(1)),
+    depart,
+    metroOK,
+    home,
     score,
     pass,
     notes,
-    now,
-  );
+    createdAt: now,
+  };
 
-  db.prepare('UPDATE users SET last_active_at = ? WHERE id = ?').run(now, user.id);
+  store.runs.push(created);
+  user.lastActiveAt = now;
+  saveStore();
 
-  const created = db.prepare('SELECT * FROM test_runs WHERE id = ?').get(id) as RunRow;
   res.status(201).json({ run: serializeRun(created) });
 });
 
 app.delete('/api/runs/:id', requireAuth, (req: AuthedRequest, res) => {
   const runId = req.params.id;
   const user = req.authUser!;
-  const existing = db.prepare('SELECT id, user_id FROM test_runs WHERE id = ?').get(runId) as
-    | { id: string; user_id: string }
-    | undefined;
-  if (!existing) {
+  const idx = store.runs.findIndex((r) => r.id === runId);
+  if (idx === -1) {
     res.status(404).json({ error: 'Không tìm thấy lượt test.' });
     return;
   }
-  if (existing.user_id !== user.id && user.role !== 'admin') {
+  if (store.runs[idx].userId !== user.id && user.role !== 'admin') {
     res.status(403).json({ error: 'Bạn không có quyền xóa lượt test này.' });
     return;
   }
-  db.prepare('DELETE FROM test_runs WHERE id = ?').run(runId);
+  store.runs.splice(idx, 1);
+  saveStore();
   res.json({ deleted: true });
 });
 
 app.delete('/api/runs', requireAuth, (req: AuthedRequest, res) => {
-  db.prepare('DELETE FROM test_runs WHERE user_id = ?').run(req.authUser!.id);
+  store.runs = store.runs.filter((r) => r.userId !== req.authUser!.id);
+  saveStore();
   res.json({ cleared: true });
 });
 
 app.get('/api/admin/overview', requireAdmin, (_req, res) => {
-  const teamRows = db
-    .prepare("SELECT * FROM users WHERE role = 'team' ORDER BY last_active_at DESC")
-    .all() as UserRow[];
+  const teamUsers = store.users
+    .filter((u) => u.role === 'team')
+    .sort((a, b) => (b.lastActiveAt > a.lastActiveAt ? 1 : -1));
 
-  const allRuns = db
-    .prepare(
-      `SELECT r.*, u.username AS account_username, u.team_name AS account_team_name, u.organization AS account_organization
-       FROM test_runs r
-       JOIN users u ON u.id = r.user_id
-       ORDER BY r.created_at DESC
-       LIMIT 1000`,
-    )
-    .all() as Array<
-    RunRow & {
-      account_username: string;
-      account_team_name: string;
-      account_organization: string;
-    }
-  >;
+  const userMap = new Map(store.users.map((u) => [u.id, u]));
+  const sortedRuns = [...store.runs]
+    .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1))
+    .slice(0, 1000);
 
-  const runsByUser = new Map<string, typeof allRuns>();
-  const runsByCase = new Map<number, typeof allRuns>();
+  const runsByUser = new Map<string, RunRecord[]>();
+  const runsByCase = new Map<number, RunRecord[]>();
 
-  for (const run of allRuns) {
-    const userList = runsByUser.get(run.user_id) || [];
-    userList.push(run);
-    runsByUser.set(run.user_id, userList);
+  for (const run of sortedRuns) {
+    const uList = runsByUser.get(run.userId) || [];
+    uList.push(run);
+    runsByUser.set(run.userId, uList);
 
-    const caseList = runsByCase.get(run.case_id) || [];
-    caseList.push(run);
-    runsByCase.set(run.case_id, caseList);
+    const cList = runsByCase.get(run.caseId) || [];
+    cList.push(run);
+    runsByCase.set(run.caseId, cList);
   }
 
-  const teams = teamRows.map((u) => {
+  const teams = teamUsers.map((u) => {
     const uRuns = runsByUser.get(u.id) || [];
-    const passedCases = new Set(uRuns.filter((r) => r.pass === 1).map((r) => r.case_id));
-    const passRuns = uRuns.filter((r) => r.pass === 1);
+    const passRuns = uRuns.filter((r) => r.pass);
+    const passedCases = new Set(passRuns.map((r) => r.caseId));
     const bestScore = uRuns.length > 0 ? Math.max(...uRuns.map((r) => r.score)) : null;
-    const fastestPass =
-      passRuns.length > 0 ? Math.min(...passRuns.map((r) => r.elapsed)) : null;
-    const drawnCases = parseDrawnCases(u.drawn_cases);
+    const fastestPass = passRuns.length > 0 ? Math.min(...passRuns.map((r) => r.elapsed)) : null;
 
     return {
       id: u.id,
       username: u.username,
-      teamName: u.team_name,
+      teamName: u.teamName,
       organization: u.organization,
-      currentCase: u.current_case,
-      drawnCount: drawnCases.length,
+      currentCase: u.currentCase,
+      drawnCount: sanitizeDrawnCases(u.drawnCases).length,
       runCount: uRuns.length,
       passRunCount: passRuns.length,
       passedCasesCount: passedCases.size,
       bestScore,
       fastestPass,
-      lastRunAt: uRuns[0]?.created_at || null,
-      lastActiveAt: u.last_active_at,
-      createdAt: u.created_at,
+      lastRunAt: uRuns[0]?.createdAt || null,
+      lastActiveAt: u.lastActiveAt,
+      createdAt: u.createdAt,
     };
   });
 
   const caseStats = Array.from({ length: 36 }, (_, idx) => {
     const caseId = idx + 1;
     const cRuns = runsByCase.get(caseId) || [];
-    const passRuns = cRuns.filter((r) => r.pass === 1);
-    const teamsPassed = new Set(passRuns.map((r) => r.user_id)).size;
+    const passRuns = cRuns.filter((r) => r.pass);
+    const teamsPassed = new Set(passRuns.map((r) => r.userId)).size;
     const avgScore =
       cRuns.length > 0
         ? Math.round(cRuns.reduce((sum, r) => sum + r.score, 0) / cRuns.length)
@@ -699,52 +633,57 @@ app.get('/api/admin/overview', requireAdmin, (_req, res) => {
     };
   });
 
-  const runs = allRuns.map((r) => ({
-    ...serializeRun(r),
-    accountUsername: r.account_username,
-    accountTeamName: r.account_team_name,
-    accountOrganization: r.account_organization,
-  }));
+  const runs = sortedRuns.map((r) => {
+    const owner = userMap.get(r.userId);
+    return {
+      ...serializeRun(r),
+      accountUsername: owner?.username || '—',
+      accountTeamName: owner?.teamName || r.teamLabel,
+      accountOrganization: owner?.organization || '',
+    };
+  });
 
   res.json({ teams, runs, caseStats });
 });
 
 app.get('/api/admin/teams/:teamId', requireAdmin, (req, res) => {
-  const team = db
-    .prepare("SELECT * FROM users WHERE id = ? AND role = 'team'")
-    .get(req.params.teamId) as UserRow | undefined;
+  const team = store.users.find((u) => u.id === req.params.teamId && u.role === 'team');
   if (!team) {
     res.status(404).json({ error: 'Không tìm thấy đội thi.' });
     return;
   }
-  const runs = db
-    .prepare('SELECT * FROM test_runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 500')
-    .all(team.id) as RunRow[];
+  const runs = store.runs
+    .filter((r) => r.userId === team.id)
+    .sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1))
+    .slice(0, 500)
+    .map(serializeRun);
 
   res.json({
     team: serializeUser(team),
-    runs: runs.map(serializeRun),
+    runs,
   });
 });
 
 app.delete('/api/admin/teams/:teamId', requireAdmin, (req, res) => {
-  const existing = db
-    .prepare("SELECT id FROM users WHERE id = ? AND role = 'team'")
-    .get(req.params.teamId) as { id: string } | undefined;
-  if (!existing) {
+  const idx = store.users.findIndex((u) => u.id === req.params.teamId && u.role === 'team');
+  if (idx === -1) {
     res.status(404).json({ error: 'Không tìm thấy tài khoản đội thi.' });
     return;
   }
-  db.prepare('DELETE FROM users WHERE id = ?').run(existing.id);
+  const [removed] = store.users.splice(idx, 1);
+  store.runs = store.runs.filter((r) => r.userId !== removed.id);
+  saveStore();
   res.json({ deleted: true });
 });
 
 app.delete('/api/admin/runs/:id', requireAdmin, (req, res) => {
-  const info = db.prepare('DELETE FROM test_runs WHERE id = ?').run(req.params.id);
-  if (info.changes === 0) {
+  const idx = store.runs.findIndex((r) => r.id === req.params.id);
+  if (idx === -1) {
     res.status(404).json({ error: 'Không tìm thấy lượt test.' });
     return;
   }
+  store.runs.splice(idx, 1);
+  saveStore();
   res.json({ deleted: true });
 });
 
