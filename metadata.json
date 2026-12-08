@@ -1,0 +1,6 @@
+{
+  "name": "R2 Test Lab · Robotics Huế 2026",
+  "description": "Hệ thống server kiểm thử robot tự hành R2 Robotics Huế 2026: bốc 36 đề sa bàn, bấm giờ 150s, lưu kết quả liên kết và bảng điều khiển quản trị.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
